@@ -1,4 +1,6 @@
 import * as cdk from 'aws-cdk-lib';
+import * as apigateway from 'aws-cdk-lib/aws-apigateway';
+import * as apigatewayv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import { Construct } from 'constructs';
 import { EcsAppConstruct } from './constructs/ecs-app-construct';
@@ -49,44 +51,93 @@ export class ApigwAlbStreamStack extends cdk.Stack {
       description: 'Security Group for VPC Link',
       allowAllOutbound: false,
     });
-
-    // Inbound: 443 from anywhere
-    vpcLinkSecurityGroup.addIngressRule(
-      ec2.Peer.anyIpv4(),
-      ec2.Port.tcp(443),
-      'Allow HTTPS from anywhere'
-    );
-
-    // Outbound: 80
-    vpcLinkSecurityGroup.addEgressRule(
-      ec2.Peer.anyIpv4(),
+    vpcLinkSecurityGroup.connections.allowTo(
+      ecsApp.alb,
       ec2.Port.tcp(80),
-      'Allow HTTP outbound'
+      'Allow API Gateway VPC Link to reach the private ALB'
     );
+
+    // API Gateway REST API private integration with ALB uses a VPC Link v2.
+    // CDK currently exposes this as an API Gateway v2 CloudFormation resource.
+    const vpcLink = new apigatewayv2.CfnVpcLink(this, 'VpcLinkV2', {
+      name: 'apigw-alb-stream-vpc-link',
+      subnetIds: vpc.isolatedSubnets.map(subnet => subnet.subnetId),
+      securityGroupIds: [vpcLinkSecurityGroup.securityGroupId],
+    });
+
+    const restApiVpcLink = apigateway.VpcLink.fromVpcLinkId(
+      this,
+      'RestApiVpcLinkV2',
+      vpcLink.attrVpcLinkId,
+    );
+
+    const stageName = 'test';
+    const api = new apigateway.RestApi(this, 'RestApi', {
+      restApiName: 'apigw-alb-stream-rest-api',
+      description: 'REST API with response streaming through VPC Link v2 to a private ALB',
+      endpointConfiguration: {
+        types: [apigateway.EndpointType.REGIONAL],
+      },
+      deployOptions: {
+        stageName,
+      },
+    });
+
+    const proxyResource = api.root.addResource('{proxy+}');
+    const proxyMethod = proxyResource.addMethod(
+      'ANY',
+      new apigateway.Integration({
+        type: apigateway.IntegrationType.HTTP_PROXY,
+        integrationHttpMethod: 'ANY',
+        uri: `http://${ecsApp.alb.loadBalancerDnsName}/{proxy}`,
+        options: {
+          connectionType: apigateway.ConnectionType.VPC_LINK,
+          vpcLink: restApiVpcLink,
+          requestParameters: {
+            'integration.request.path.proxy': 'method.request.path.proxy',
+          },
+          responseTransferMode: apigateway.ResponseTransferMode.STREAM,
+          timeout: cdk.Duration.seconds(60),
+        },
+      }),
+      {
+        authorizationType: apigateway.AuthorizationType.NONE,
+        requestParameters: {
+          'method.request.path.proxy': true,
+        },
+      },
+    );
+
+    const cfnProxyMethod = proxyMethod.node.defaultChild as apigateway.CfnMethod;
+    cfnProxyMethod.addPropertyOverride('Integration.IntegrationTarget', ecsApp.listener.listenerArn);
+    api.latestDeployment?.addToLogicalId({
+      integrationTarget: ecsApp.listener.listenerArn,
+      vpcLinkType: 'V2',
+    });
 
     // Outputs
+    new cdk.CfnOutput(this, 'ApiEndpoint', {
+      value: api.url,
+      description: 'API Gateway endpoint URL',
+      exportName: 'ApiEndpoint',
+    });
+
+    new cdk.CfnOutput(this, 'RestApiId', {
+      value: api.restApiId,
+      description: 'REST API ID',
+      exportName: 'RestApiId',
+    });
+
+    new cdk.CfnOutput(this, 'VpcLinkId', {
+      value: vpcLink.attrVpcLinkId,
+      description: 'VPC Link v2 ID',
+      exportName: 'VpcLinkId',
+    });
+
     new cdk.CfnOutput(this, 'ALBDnsName', {
       value: ecsApp.alb.loadBalancerDnsName,
       description: 'Private ALB DNS Name',
       exportName: 'ALBDnsName',
-    });
-
-    new cdk.CfnOutput(this, 'ALBArn', {
-      value: ecsApp.alb.loadBalancerArn,
-      description: 'Private ALB ARN',
-      exportName: 'ALBArn',
-    });
-
-    new cdk.CfnOutput(this, 'VpcLinkSecurityGroupId', {
-      value: vpcLinkSecurityGroup.securityGroupId,
-      description: 'Security Group ID for VPC Link',
-      exportName: 'VpcLinkSecurityGroupId',
-    });
-
-    new cdk.CfnOutput(this, 'PrivateSubnetIds', {
-      value: vpc.isolatedSubnets.map(subnet => subnet.subnetId).join(','),
-      description: 'Private Subnet IDs for VPC Link',
-      exportName: 'PrivateSubnetIds',
     });
 
   }
