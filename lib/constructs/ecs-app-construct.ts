@@ -13,6 +13,7 @@ export interface EcsAppConstructProps {
 export class EcsAppConstruct extends Construct {
   public readonly service: ecs.FargateService;
   public readonly alb: elbv2.ApplicationLoadBalancer;
+  public readonly listener: elbv2.ApplicationListener;
 
   constructor(scope: Construct, id: string, props: EcsAppConstructProps) {
     super(scope, id);
@@ -22,7 +23,7 @@ export class EcsAppConstruct extends Construct {
     // ECS Cluster
     const cluster = new ecs.Cluster(this, 'Cluster', {
       vpc,
-      containerInsights: true,
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
 
     // Task Role
@@ -65,9 +66,10 @@ export class EcsAppConstruct extends Construct {
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
     });
 
-    const listener = this.alb.addListener('Listener', {
+    this.listener = this.alb.addListener('Listener', {
       port: 80,
       protocol: elbv2.ApplicationProtocol.HTTP,
+      open: false,
     });
 
     // Fargate Service
@@ -75,11 +77,12 @@ export class EcsAppConstruct extends Construct {
       cluster,
       taskDefinition,
       desiredCount: 1,
+      minHealthyPercent: 100,
       assignPublicIp: false,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
     });
 
-    listener.addTargets('ECS', {
+    this.listener.addTargets('ECS', {
       port: 8080,
       protocol: elbv2.ApplicationProtocol.HTTP,
       targets: [this.service],
